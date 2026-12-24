@@ -247,4 +247,144 @@ class CoreComponentsTest {
         assertEquals(2000.toShort(), outBuf.short)
         assertEquals((-3000).toShort(), outBuf.short)
     }
+
+    @Test
+    fun jobStore_persistsQueueFifoAndRecoversInterruptedJobs() {
+        val tempDir = createTempDirectory("job-store-test").toFile()
+        try {
+            val store = JobStore(tempDir)
+            val staged1 = store.stagedInputFile("job-1").apply {
+                parentFile?.mkdirs()
+                writeBytes(byteArrayOf(1, 2, 3, 4))
+            }
+            val j1 = store.createJob(
+                callerUid = 10123,
+                displayName = "first.m4a",
+                language = "ja-JP",
+                paced = false,
+                sourceUriString = null,
+                stagedInputPath = staged1.absolutePath,
+                nowMs = 1000L,
+                jobId = "job-1"
+            )
+            val j2 = store.createJob(
+                callerUid = 10123,
+                displayName = "second.m4a",
+                language = "ja-JP",
+                paced = true,
+                sourceUriString = "content://example/audio/2",
+                stagedInputPath = null,
+                nowMs = 2000L,
+                jobId = "job-2"
+            )
+
+            // FIFO selection
+            assertEquals("job-1", store.nextQueuedJob()?.info?.jobId)
+
+            // Simulate job-1 running when process died (attempt 1 of 3)
+            val running1 = j1.copy(
+                attemptCount = 1,
+                info = j1.info.copy(state = TranscriptionJobInfo.STATE_RUNNING)
+            )
+            store.save(running1)
+
+            // Reload from a fresh JobStore instance (simulating process restart)
+            val restarted = JobStore(tempDir)
+            val recovered = restarted.recoverInterruptedJobs(maxAttempts = 3, nowMs = 5000L)
+            assertEquals(1, recovered.size)
+            assertEquals(TranscriptionJobInfo.STATE_QUEUED, recovered[0].info.state)
+            assertEquals("job-1", restarted.nextQueuedJob()?.info?.jobId)
+
+            // Simulate hitting maxAttempts with a partial transcript saved -> STATE_INCOMPLETE
+            restarted.transcriptFile("job-1").writeText("途中まで認識できた文章\n", Charsets.UTF_8)
+            restarted.save(
+                recovered[0].copy(
+                    attemptCount = 3,
+                    info = recovered[0].info.copy(state = TranscriptionJobInfo.STATE_RUNNING)
+                )
+            )
+            val exhausted = restarted.recoverInterruptedJobs(maxAttempts = 3, nowMs = 9000L)
+            assertEquals(1, exhausted.size)
+            assertEquals(TranscriptionJobInfo.STATE_INCOMPLETE, exhausted[0].info.state)
+            assertEquals(
+                TranscriptContentProvider.transcriptUriString("job-1"),
+                exhausted[0].info.resultUri
+            )
+            // Internal staged audio copy should be cleaned up once terminal
+            assertFalse(staged1.exists())
+            // Next queued job should now be job-2
+            assertEquals("job-2", restarted.nextQueuedJob()?.info?.jobId)
+            assertEquals(true, restarted.load("job-2")?.info?.paced)
+            assertEquals(10123, restarted.load("job-2")?.callerUid)
+        } finally {
+            tempDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun jobStore_recoversInterruptedJobWithoutTranscriptAsFailedAndPrunesOldTerminal() {
+        val tempDir = createTempDirectory("job-store-prune-test").toFile()
+        try {
+            val store = JobStore(tempDir)
+            val j = store.createJob(
+                callerUid = 20001,
+                displayName = "lost.wav",
+                language = "ja-JP",
+                paced = false,
+                sourceUriString = null,
+                stagedInputPath = File(tempDir, "missing.bin").absolutePath,
+                nowMs = 100L,
+                jobId = "job-missing"
+            )
+            store.save(j.copy(attemptCount = 1, info = j.info.copy(state = TranscriptionJobInfo.STATE_RUNNING)))
+            val recovered = store.recoverInterruptedJobs(maxAttempts = 3, nowMs = 200L)
+            assertEquals(1, recovered.size)
+            assertEquals(TranscriptionJobInfo.STATE_FAILED, recovered[0].info.state)
+
+            // Create 5 terminal jobs and prune to keep 2
+            for (i in 1..5) {
+                val r = store.createJob(
+                    callerUid = 20001,
+                    displayName = "done-$i.wav",
+                    language = "ja-JP",
+                    paced = false,
+                    sourceUriString = null,
+                    stagedInputPath = null,
+                    nowMs = i * 1000L,
+                    jobId = "done-$i"
+                )
+                store.save(
+                    r.copy(
+                        info = r.info.copy(
+                            state = TranscriptionJobInfo.STATE_SUCCEEDED,
+                            finishedAtMs = i * 1000L
+                        )
+                    )
+                )
+            }
+            store.pruneOldTerminal(keepCount = 2)
+            val remainingIds = store.loadAll().map { it.info.jobId }.toSet()
+            assertEquals(setOf("done-4", "done-5"), remainingIds)
+        } finally {
+            tempDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun contentProviderPathParser_validatesStrictJobIdsAndKinds() {
+        assertEquals(
+            TranscriptContentProvider.ParsedPath("abc-123_DEF", "transcript"),
+            TranscriptContentProvider.parsePathSegments(listOf("jobs", "abc-123_DEF", "transcript"))
+        )
+        assertEquals(
+            TranscriptContentProvider.ParsedPath("abc-123_DEF", "diagnostics"),
+            TranscriptContentProvider.parsePathSegments(listOf("jobs", "abc-123_DEF", "diagnostics"))
+        )
+        // Reject path traversal, unknown kinds, or malformed paths
+        assertEquals(null, TranscriptContentProvider.parsePathSegments(listOf("jobs", "..", "transcript")))
+        assertEquals(null, TranscriptContentProvider.parsePathSegments(listOf("jobs", "a/b", "transcript")))
+        assertEquals(null, TranscriptContentProvider.parsePathSegments(listOf("jobs", "abc", "source.bin")))
+        assertEquals(null, TranscriptContentProvider.parsePathSegments(listOf("other", "abc", "transcript")))
+        assertEquals(null, TranscriptContentProvider.parsePathSegments(listOf("jobs", "abc")))
+    }
 }

@@ -1,0 +1,48 @@
+# Perfetto trace configuration for investigating Pixel 7 (Tensor G2 / gs201)
+# EdgeTPU and NNAPI activity during on-device speech recognition.
+#
+# Usage:
+#   adb push docs/pixel7-tpu-trace.pbtx /data/local/tmp/
+#   adb shell perfetto -c /data/local/tmp/pixel7-tpu-trace.pbtx \
+#       -o /data/local/tmp/tpu_speech_trace.perfetto-trace
+#   # Run transcription in Local Transcriber during the capture window
+#   adb pull /data/local/tmp/tpu_speech_trace.perfetto-trace .
+#   # Inspect at https://ui.perfetto.dev/
+
+buffers: {
+  size_kb: 65536
+  fill_policy: RING_BUFFER
+}
+
+data_sources: {
+  config {
+    name: "linux.ftrace"
+    ftrace_config {
+      ftrace_events: "sched/sched_switch"
+      ftrace_events: "power/cpu_frequency"
+      ftrace_events: "power/cpu_idle"
+      ftrace_events: "power/suspend_resume"
+      # Tensor G2 EdgeTPU kernel tracepoints (if exposed by kernel build)
+      ftrace_events: "edgetpu/*"
+      atrace_categories: "nnapi"
+      atrace_categories: "audio"
+      atrace_categories: "binder_driver"
+      atrace_categories: "hal"
+    }
+  }
+}
+
+data_sources: {
+  config {
+    name: "android.power"
+    android_power_config {
+      battery_poll_ms: 1000
+      battery_counters: BATTERY_COUNTER_CAPACITY_PERCENT
+      battery_counters: BATTERY_COUNTER_CHARGE
+      battery_counters: BATTERY_COUNTER_CURRENT
+      collect_power_rails: true
+    }
+  }
+}
+
+duration_ms: 30000

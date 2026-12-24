@@ -1,11 +1,18 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
     <!-- SpeechRecognizer requires this even for injected audio. No INTERNET permission. -->
     <uses-permission android:name="android.permission.RECORD_AUDIO"/>
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC"/>
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>
     <queries>
         <intent><action android:name="android.speech.RecognitionService"/></intent>
     </queries>
-    <application android:label="Local Transcriber" android:allowBackup="false"
-        android:theme="@android:style/Theme.Material.Light.NoActionBar">
+    <application
+        android:label="Local Transcriber"
+        android:icon="@mipmap/ic_launcher"
+        android:roundIcon="@mipmap/ic_launcher_round"
+        android:allowBackup="false"
+        android:theme="@style/Theme.LocalTranscriber">
         <activity android:name=".MainActivity" android:exported="true"
             android:configChanges="orientation|screenSize|keyboardHidden">
             <intent-filter>
@@ -18,5 +25,22 @@
                 <data android:mimeType="audio/*"/>
             </intent-filter>
         </activity>
+
+        <!-- Exported AIDL service for external apps to enqueue audio and retrieve transcripts without UI -->
+        <service
+            android:name=".TranscriptionService"
+            android:exported="true"
+            android:foregroundServiceType="dataSync">
+            <intent-filter>
+                <action android:name="jp.oquno.localtranscriber.action.TRANSCRIBE_SERVICE"/>
+            </intent-filter>
+        </service>
+
+        <!-- Read-only ContentProvider for grantable transcript & diagnostics content:// URIs -->
+        <provider
+            android:name=".TranscriptContentProvider"
+            android:authorities="jp.oquno.localtranscriber.provider"
+            android:exported="false"
+            android:grantUriPermissions="true"/>
     </application>
 </manifest>
