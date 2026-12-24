@@ -26,7 +26,7 @@ fi
 "$BT/aapt2" link -I "$SDK" --manifest "$OUT/AndroidManifest.xml" \
   "${RES_ARGS[@]}" \
   --java "$OUT/gen" \
-  --min-sdk-version 33 --target-sdk-version 34 --version-code 1 --version-name 0.1.0 \
+  --min-sdk-version 33 --target-sdk-version 34 --version-code 2 --version-name 0.1.0 \
   -o "$OUT/unsigned.apk"
 
 # 2. Generate Java sources from AIDL definitions

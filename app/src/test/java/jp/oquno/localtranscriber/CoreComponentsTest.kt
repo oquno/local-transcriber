@@ -387,4 +387,75 @@ class CoreComponentsTest {
         assertEquals(null, TranscriptContentProvider.parsePathSegments(listOf("other", "abc", "transcript")))
         assertEquals(null, TranscriptContentProvider.parsePathSegments(listOf("jobs", "abc")))
     }
+
+    @Test
+    fun pcmConverter_handles24BitUnalignedChunkBoundaries() {
+        // 16kHz 1ch 24-bit packed PCM: 3 bytes per frame; feed 2 samples (6 bytes) split as 4 + 2 bytes.
+        val out = ByteArrayOutputStream()
+        val converter = PcmDecoder.Converter(
+            rate = 16_000,
+            channels = 1,
+            encoding = AudioFormat.ENCODING_PCM_24BIT_PACKED,
+            sink = { data, off, len -> out.write(data, off, len); true }
+        )
+        assertEquals(3, converter.frameBytes)
+        // Sample 1: +0x100000 (1048576 / 256 = +4096) -> LE bytes: 0x00, 0x00, 0x10
+        // Sample 2: -0x080000 (-524288 / 256 = -2048) -> LE bytes: 0x00, 0x00, 0xF8
+        val raw = byteArrayOf(0x00, 0x00, 0x10, 0x00, 0x00, 0xF8.toByte())
+        assertTrue(converter.consume(ByteBuffer.wrap(raw, 0, 4)))
+        assertTrue(converter.consume(ByteBuffer.wrap(raw, 4, 2)))
+        assertTrue(converter.flush())
+
+        val result = ByteBuffer.wrap(out.toByteArray()).order(ByteOrder.LITTLE_ENDIAN)
+        assertEquals(4, result.remaining())
+        assertEquals(4096.toShort(), result.short)
+        assertEquals((-2048).toShort(), result.short)
+    }
+
+    @Test
+    fun activeSessionCoordinator_enforcesMutualExclusionAndNotifiesOnRelease() {
+        ActiveSessionCoordinator.resetForTest()
+        var releaseCount = 0
+        val listener: () -> Unit = { releaseCount++ }
+        ActiveSessionCoordinator.addOnReleaseListener(listener)
+        try {
+            assertTrue(ActiveSessionCoordinator.tryAcquire(ActiveSessionCoordinator.Owner.UI))
+            assertFalse(ActiveSessionCoordinator.tryAcquire(ActiveSessionCoordinator.Owner.SERVICE))
+            // Re-acquiring by the same owner is idempotent.
+            assertTrue(ActiveSessionCoordinator.tryAcquire(ActiveSessionCoordinator.Owner.UI))
+
+            ActiveSessionCoordinator.release(ActiveSessionCoordinator.Owner.SERVICE) // wrong owner: no-op
+            assertEquals(0, releaseCount)
+            assertEquals(ActiveSessionCoordinator.Owner.UI, ActiveSessionCoordinator.owner())
+
+            ActiveSessionCoordinator.release(ActiveSessionCoordinator.Owner.UI)
+            assertEquals(1, releaseCount)
+            assertTrue(ActiveSessionCoordinator.tryAcquire(ActiveSessionCoordinator.Owner.SERVICE))
+            ActiveSessionCoordinator.release(ActiveSessionCoordinator.Owner.SERVICE)
+            assertEquals(2, releaseCount)
+        } finally {
+            ActiveSessionCoordinator.removeOnReleaseListener(listener)
+            ActiveSessionCoordinator.resetForTest()
+        }
+    }
+
+    @Test
+    fun jobStore_preservesSafeExtensionOnStagedInputAndCleansUp() {
+        val tempDir = createTempDirectory("job-store-ext-test").toFile()
+        try {
+            val store = JobStore(tempDir)
+            val m4a = store.stagedInputFile("job-ext", "meeting.M4A")
+            assertEquals("source.m4a", m4a.name)
+            m4a.parentFile?.mkdirs()
+            m4a.writeBytes(byteArrayOf(1, 2, 3))
+
+            val unsafe = store.stagedInputFile("job-ext2", "weird.foo/bar")
+            assertEquals("source.bin", unsafe.name)
+
+            store.deleteStagedInput("job-ext")
+            assertFalse(m4a.exists())
+        } finally {
+            tempDir.deleteRecursively()
+        }
+    }
 }

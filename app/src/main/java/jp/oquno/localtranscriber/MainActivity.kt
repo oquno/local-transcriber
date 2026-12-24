@@ -3,8 +3,11 @@ package jp.oquno.localtranscriber
 import android.Manifest
 import android.app.Activity
 import android.app.AlertDialog
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.graphics.Typeface
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -40,6 +43,7 @@ class MainActivity : Activity() {
     private lateinit var recoverButton: Button
     private lateinit var jobsButton: Button
     private lateinit var cancelButton: Button
+    private lateinit var copyButton: Button
     private lateinit var saveButton: Button
     private lateinit var logButton: Button
     private lateinit var checkButton: Button
@@ -89,15 +93,27 @@ class MainActivity : Activity() {
         }
         scroll.requestApplyInsets()
 
-        fun label(text: String, size: Float = 14f): TextView =
-            TextView(this).apply { this.text = text; textSize = size; root.addView(this) }
+        val dp = resources.displayMetrics.density
+        fun label(text: String, size: Float = 14f, topMarginDp: Int = 0, bold: Boolean = false): TextView =
+            TextView(this).apply {
+                this.text = text
+                textSize = size
+                if (bold) setTypeface(typeface, Typeface.BOLD)
+                if (topMarginDp > 0) {
+                    layoutParams = LinearLayout.LayoutParams(
+                        LinearLayout.LayoutParams.MATCH_PARENT,
+                        LinearLayout.LayoutParams.WRAP_CONTENT
+                    ).apply { topMargin = (topMarginDp * dp).toInt() }
+                }
+                root.addView(this)
+            }
         fun button(text: String, action: () -> Unit): Button =
             Button(this).apply { this.text = text; setOnClickListener { action() }; root.addView(this) }
 
-        label("Local Transcriber", 25f)
+        label("Local Transcriber", 25f, bold = true).setTextColor(getColor(R.color.brand_primary_dark))
         label("標準オンデバイス音声認識 / 日本語 (ja-JP)")
-        label("検証用：機内モードで、マイクに話しかけずに実行してください。")
-        sourceView = label("音声ファイル未選択")
+        label("検証用：機内モードで、マイクに話しかけずに実行してください。", topMarginDp = 4)
+        sourceView = label("音声ファイル未選択", topMarginDp = 10, bold = true)
         pickButton = button("音声ファイルを選択") { pick() }
         checkButton = button("オンデバイス・日本語の対応状態を確認") { checkSupport() }
         recoverButton = button("保存済みの結果を回収") { showSavedTranscriptsDialog() }
@@ -108,14 +124,15 @@ class MainActivity : Activity() {
         }
         startButton = button("文字起こし開始") { requestStart() }
         cancelButton = button("中断") { engine.cancel("ユーザーによる中断") }
-        status = label("待機中", 15f)
-        label("確定した文字起こし", 18f)
+        status = label("待機中", 15f, topMarginDp = 10)
+        label("確定した文字起こし", 18f, topMarginDp = 14, bold = true).setTextColor(getColor(R.color.brand_primary_dark))
         autosaveView = label("逐次自動保存: 待機中", 12f)
-        resultView = label("").apply { setTextIsSelectable(true); minLines = 3 }
+        resultView = label("", topMarginDp = 4).apply { setTextIsSelectable(true); minLines = 3 }
         partialView = label("")
+        copyButton = button("文字起こしをコピー") { copyTranscript() }
         saveButton = button("文字起こしをTXTに保存") { export(resultView.text.toString(), baseName() + ".txt") }
-        label("診断ログ", 18f)
-        logView = label("").apply { setTextIsSelectable(true) }
+        label("診断ログ", 18f, topMarginDp = 14, bold = true).setTextColor(getColor(R.color.brand_primary_dark))
+        logView = label("", topMarginDp = 4).apply { setTextIsSelectable(true) }
         logButton = button("診断ログをTXTに保存") { export(diagnostics.fullText(), baseName() + ".diagnostics.txt") }
 
         log("端末: ${Build.MANUFACTURER} ${Build.MODEL}; Android ${Build.VERSION.RELEASE}; API ${Build.VERSION.SDK_INT}")
@@ -133,11 +150,34 @@ class MainActivity : Activity() {
         receive(intent)
     }
 
+    override fun onResume() {
+        super.onResume()
+        updateButtons()
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        receive(intent)
+    }
+
     private fun receive(intent: Intent) {
-        if (intent.action == Intent.ACTION_SEND) {
-            val uri = intent.getParcelableExtra(Intent.EXTRA_STREAM, Uri::class.java)
-            if (uri != null && !engine.isRunning) select(uri)
+        val uri = when (intent.action) {
+            Intent.ACTION_SEND ->
+                intent.getParcelableExtra(Intent.EXTRA_STREAM, Uri::class.java)
+                    ?: intent.clipData?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.uri
+            Intent.ACTION_VIEW -> intent.data
+            else -> null
         }
+        if (uri != null && !engine.isRunning) select(uri)
+    }
+
+    private fun copyTranscript() {
+        val text = resultView.text.toString()
+        if (text.isBlank()) return
+        val cm = getSystemService(ClipboardManager::class.java) ?: return
+        cm.setPrimaryClip(ClipData.newPlainText(baseName(), text))
+        Toast.makeText(this, "クリップボードにコピーしました", Toast.LENGTH_SHORT).show()
     }
 
     private fun pick() {
@@ -369,9 +409,17 @@ class MainActivity : Activity() {
     private fun startRun() {
         val uri = source ?: return
         if (engine.isRunning || supportRecognizer != null) return
+        if (!ActiveSessionCoordinator.tryAcquire(ActiveSessionCoordinator.Owner.UI)) {
+            val msg = "バックグラウンドの外部連携ジョブが処理中です。完了または中断後に実行してください。"
+            log(msg)
+            Toast.makeText(this, msg, Toast.LENGTH_LONG).show()
+            updateButtons()
+            return
+        }
         val writer = try {
             TranscriptStore.startSession(filesDir, baseName())
         } catch (e: Exception) {
+            ActiveSessionCoordinator.release(ActiveSessionCoordinator.Owner.UI)
             log("逐次保存ファイル準備失敗: ${e.message}")
             return
         }
@@ -381,7 +429,7 @@ class MainActivity : Activity() {
         partialView.text = ""
         autosaveView.text = "逐次自動保存先: ${writer.file.name} (確定セグメントごとに保存)"
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-        engine.start(
+        val started = engine.start(
             TranscriptionEngine.Config(
                 audioUri = uri,
                 language = TranscriptionEngine.DEFAULT_LANGUAGE,
@@ -390,6 +438,11 @@ class MainActivity : Activity() {
                 diagnostics = diagnostics
             )
         )
+        if (!started) {
+            activeWriter = null
+            window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+            ActiveSessionCoordinator.release(ActiveSessionCoordinator.Owner.UI)
+        }
         updateButtons()
     }
 
@@ -416,6 +469,7 @@ class MainActivity : Activity() {
 
         override fun onFinished(outcome: TranscriptionEngine.Outcome) {
             activeWriter = null
+            ActiveSessionCoordinator.release(ActiveSessionCoordinator.Owner.UI)
             TranscriptStore.pruneOld(filesDir)
             window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
             partialView.text = ""
@@ -441,13 +495,25 @@ class MainActivity : Activity() {
 
     private fun updateButtons() {
         val idle = !engine.isRunning && supportRecognizer == null
+        val savedCount = TranscriptStore.listSaved(filesDir).size
+        val jobs = jobStore.loadAll()
+        val activeJobs = jobs.count { !it.info.isTerminal }
+
         pickButton.isEnabled = idle
         startButton.isEnabled = idle && source != null
         checkButton.isEnabled = idle
-        recoverButton.isEnabled = idle && TranscriptStore.listSaved(filesDir).isNotEmpty()
+        recoverButton.isEnabled = idle && savedCount > 0
+        recoverButton.text = if (savedCount > 0) "保存済みの結果を回収 ($savedCount 件)" else "保存済みの結果を回収"
+        jobsButton.text = when {
+            activeJobs > 0 -> "外部連携ジョブ一覧 (AIDL: ${jobs.size}件 / 処理中 $activeJobs 件)"
+            jobs.isNotEmpty() -> "外部連携ジョブ一覧 (AIDL: ${jobs.size}件)"
+            else -> "外部連携ジョブ一覧 (AIDL)"
+        }
         pace.isEnabled = idle
         cancelButton.isEnabled = engine.isRunning
-        saveButton.isEnabled = !engine.isRunning && resultView.text.isNotBlank()
+        val hasResult = !engine.isRunning && resultView.text.isNotBlank()
+        copyButton.isEnabled = hasResult
+        saveButton.isEnabled = hasResult
         logButton.isEnabled = diagnostics.isNotEmpty()
     }
 
@@ -455,6 +521,7 @@ class MainActivity : Activity() {
         if (engine.isRunning) {
             engine.cancel("Activity終了")
         }
+        ActiveSessionCoordinator.release(ActiveSessionCoordinator.Owner.UI)
         supportRecognizer?.destroy()
         supportRecognizer = null
         handler.removeCallbacksAndMessages(null)

@@ -114,6 +114,7 @@ internal class TranscriptionEngine(
 
     private val handler = Handler(Looper.getMainLooper())
     private var active: Run? = null
+    private var pendingTick: Runnable? = null
 
     val isRunning: Boolean
         get() = active != null
@@ -338,7 +339,11 @@ internal class TranscriptionEngine(
         )
         when (decision) {
             is TimeoutPolicy.Decision.Timeout -> finishRun(run, decision.reason, segmentedEnd = false)
-            TimeoutPolicy.Decision.Continue -> handler.postDelayed({ tick(run) }, 500)
+            TimeoutPolicy.Decision.Continue -> {
+                val next = Runnable { tick(run) }
+                pendingTick = next
+                handler.postDelayed(next, 500)
+            }
         }
     }
 
@@ -541,6 +546,8 @@ internal class TranscriptionEngine(
         val complete = segmentedEnd && run.decodeFinishedAt > 0L && run.sent == run.totalDecodedBytes &&
             run.eofAt > 0L && run.confirmedChars > 0
         active = null
+        pendingTick?.let { handler.removeCallbacks(it) }
+        pendingTick = null
         run.cancelled.set(true)
         run.queue.cancel()
         runCatching { run.recognizer?.cancel() }

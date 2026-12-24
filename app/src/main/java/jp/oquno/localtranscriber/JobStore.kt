@@ -35,7 +35,14 @@ internal class JobStore(private val baseDir: File) {
         return File(jobsRoot(), jobId)
     }
 
-    fun stagedInputFile(jobId: String): File = File(jobDir(jobId), STAGED_INPUT_NAME)
+    fun stagedInputFile(jobId: String, displayName: String? = null): File {
+        val ext = displayName
+            ?.substringAfterLast('.', "")
+            ?.lowercase()
+            ?.takeIf { SAFE_EXT.matches(it) }
+            ?: "bin"
+        return File(jobDir(jobId), "source.$ext")
+    }
     fun transcriptFile(jobId: String): File = File(jobDir(jobId), TRANSCRIPT_NAME)
     fun previousTranscriptFile(jobId: String): File = File(jobDir(jobId), PREV_TRANSCRIPT_NAME)
     fun diagnosticsFile(jobId: String): File = File(jobDir(jobId), DIAGNOSTICS_NAME)
@@ -190,7 +197,7 @@ internal class JobStore(private val baseDir: File) {
                 saveLocked(record.copy(stagedInputPath = null))
             }
         } else if (isValidJobId(jobId)) {
-            runCatching { stagedInputFile(jobId).delete() }
+            deleteAnyStagedFilesInDir(jobDir(jobId))
         }
     }
 
@@ -214,7 +221,12 @@ internal class JobStore(private val baseDir: File) {
         record.stagedInputPath?.let { path ->
             runCatching { File(path).delete() }
         }
-        runCatching { stagedInputFile(record.info.jobId).delete() }
+        deleteAnyStagedFilesInDir(jobDir(record.info.jobId))
+    }
+
+    private fun deleteAnyStagedFilesInDir(dir: File) {
+        dir.listFiles { f -> f.isFile && f.name.startsWith("source.") }
+            ?.forEach { runCatching { it.delete() } }
     }
 
     private fun saveLocked(record: JobRecord) {
@@ -304,6 +316,7 @@ internal class JobStore(private val baseDir: File) {
         const val DEFAULT_MAX_ATTEMPTS = 3
         const val MAX_TERMINAL_JOBS = 30
         private val VALID_ID = Regex("^[A-Za-z0-9_-]{1,64}$")
+        private val SAFE_EXT = Regex("^[a-z0-9]{1,8}$")
 
         fun isValidJobId(jobId: String?): Boolean = jobId != null && VALID_ID.matches(jobId)
     }

@@ -130,7 +130,8 @@ object PcmDecoder {
             if (mime == "audio/raw") {
                 val rawConverter = Converter(input, countingSink)
                 converter = rawConverter
-                val buffer = ByteBuffer.allocate(256 * 1024)
+                val rawBufSize = ((256 * 1024) / rawConverter.frameBytes).coerceAtLeast(1) * rawConverter.frameBytes
+                val buffer = ByteBuffer.allocate(rawBufSize)
                 while (!cancelled()) {
                     buffer.clear()
                     val n = extractor.readSampleData(buffer, 0)
@@ -253,9 +254,12 @@ object PcmDecoder {
             AudioFormat.ENCODING_PCM_32BIT, AudioFormat.ENCODING_PCM_FLOAT -> 4
             else -> error("未対応PCM encoding=$encoding")
         }
+        val frameBytes: Int = channels * sampleBytes
         private val isPassthrough = rate == RATE && channels == 1 && encoding == AudioFormat.ENCODING_PCM_16BIT
         private val outBuf = ByteArray(8192)
         private var outPos = 0
+        private val carry = ByteArray(frameBytes)
+        private var carryPos = 0
         private var phase = 0
         private var sum = 0.0
 
@@ -267,9 +271,36 @@ object PcmDecoder {
 
         fun consume(data: ByteBuffer): Boolean {
             data.order(ByteOrder.LITTLE_ENDIAN)
-            val frameBytes = channels * sampleBytes
-            require(data.remaining() % frameBytes == 0) { "PCM フレーム境界不正" }
+            if (!data.hasRemaining()) return true
 
+            // Complete any partial frame carried over from a previous chunk boundary.
+            if (carryPos > 0) {
+                val need = frameBytes - carryPos
+                val take = min(need, data.remaining())
+                data.get(carry, carryPos, take)
+                carryPos += take
+                if (carryPos < frameBytes) return true
+                carryPos = 0
+                if (!consumeAligned(ByteBuffer.wrap(carry).order(ByteOrder.LITTLE_ENDIAN))) return false
+            }
+
+            val trailing = data.remaining() % frameBytes
+            val alignedLen = data.remaining() - trailing
+            if (alignedLen > 0) {
+                val savedLimit = data.limit()
+                data.limit(data.position() + alignedLen)
+                val ok = consumeAligned(data)
+                data.limit(savedLimit)
+                if (!ok) return false
+            }
+            if (trailing > 0) {
+                data.get(carry, 0, trailing)
+                carryPos = trailing
+            }
+            return true
+        }
+
+        private fun consumeAligned(data: ByteBuffer): Boolean {
             if (isPassthrough) {
                 while (data.hasRemaining()) {
                     val toCopy = min(data.remaining(), outBuf.size - outPos)

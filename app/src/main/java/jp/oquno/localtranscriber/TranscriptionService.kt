@@ -18,6 +18,7 @@ import android.os.Looper
 import android.os.ParcelFileDescriptor
 import android.os.Process
 import android.os.RemoteCallbackList
+import android.provider.OpenableColumns
 import android.speech.SpeechRecognizer
 import java.io.File
 import java.io.FileOutputStream
@@ -38,10 +39,17 @@ class TranscriptionService : Service() {
     private lateinit var engine: TranscriptionEngine
     private val callbacks = RemoteCallbackList<ITranscriptionCallback>()
 
+    @Volatile
     private var activeJobId: String? = null
+    @Volatile
+    private var activeJobRecord: JobStore.JobRecord? = null
     private var activeDiagnostics: DiagnosticsLogger? = null
     private var lastNotificationUpdateMs: Long = 0L
+    private var lastProgressPersistMs: Long = 0L
     private var inForeground: Boolean = false
+    private val onSessionReleased: () -> Unit = {
+        mainHandler.post { processNext() }
+    }
 
     private val binder = object : ITranscriptionService.Stub() {
         override fun getApiVersion(): Int = TranscriptionJobInfo.API_VERSION
@@ -55,7 +63,9 @@ class TranscriptionService : Service() {
             requireNotNull(audioUri) { "audioUri must not be null" }
             val callerUid = Binder.getCallingUid()
             val jobId = UUID.randomUUID().toString()
-            val resolvedName = displayName?.takeIf { it.isNotBlank() } ?: "audio"
+            val resolvedName = displayName?.takeIf { it.isNotBlank() }
+                ?: queryDisplayName(audioUri)
+                ?: "audio"
             val resolvedLang = language?.takeIf { it.isNotBlank() } ?: TranscriptionEngine.DEFAULT_LANGUAGE
 
             var persistableUri: String? = null
@@ -80,7 +90,7 @@ class TranscriptionService : Service() {
             if (persistableUri == null) {
                 val input = contentResolver.openInputStream(audioUri)
                     ?: throw IllegalArgumentException("音声URIを開けません: $audioUri")
-                stagedPath = stageInputStream(jobId, input)
+                stagedPath = stageInputStream(jobId, resolvedName, input)
             }
 
             val record = jobStore.createJob(
@@ -110,7 +120,7 @@ class TranscriptionService : Service() {
             val resolvedLang = language?.takeIf { it.isNotBlank() } ?: TranscriptionEngine.DEFAULT_LANGUAGE
 
             val stagedPath = ParcelFileDescriptor.AutoCloseInputStream(audioFd).use { input ->
-                stageInputStream(jobId, input)
+                stageInputStream(jobId, resolvedName, input)
             }
 
             val record = jobStore.createJob(
@@ -130,14 +140,17 @@ class TranscriptionService : Service() {
         override fun getJobStatus(jobId: String?): TranscriptionJobInfo? {
             if (!JobStore.isValidJobId(jobId)) return null
             val callerUid = Binder.getCallingUid()
-            val record = jobStore.load(jobId!!) ?: return null
-            if (!canAccess(record, callerUid)) return null
+            val live = activeJobRecord
+            val record = if (live != null && live.info.jobId == jobId) live else jobStore.load(jobId!!)
+            if (record == null || !canAccess(record, callerUid)) return null
             return record.info
         }
 
         override fun listJobs(): List<TranscriptionJobInfo> {
             val callerUid = Binder.getCallingUid()
+            val live = activeJobRecord
             return jobStore.loadAll()
+                .map { if (live != null && it.info.jobId == live.info.jobId) live else it }
                 .filter { canAccess(it, callerUid) }
                 .map { it.info }
         }
@@ -201,6 +214,7 @@ class TranscriptionService : Service() {
         jobStore = JobStore(filesDir)
         ensureNotificationChannel()
         engine = TranscriptionEngine(this, engineListener)
+        ActiveSessionCoordinator.addOnReleaseListener(onSessionReleased)
 
         // Recover any jobs interrupted by a previous process kill and resume processing.
         val recovered = jobStore.recoverInterruptedJobs()
@@ -231,17 +245,32 @@ class TranscriptionService : Service() {
 
     override fun onBind(intent: Intent?): IBinder = binder
 
+    override fun onTimeout(startId: Int, fgsType: Int) {
+        // Android 15+ dataSync FGS timeout safeguard: pause cleanly while keeping STATE_RUNNING
+        // so the job resumes cleanly on next start/bind instead of crashing with RemoteServiceException.
+        pauseActiveForResume("Foreground Service 制限時間に到達（再開待機）")
+        leaveForegroundIfIdle()
+    }
+
     override fun onDestroy() {
-        if (activeJobId != null) {
-            // Clear activeJobId before cancelling the engine so onFinished() does not overwrite
-            // STATE_RUNNING or delete staged input; recoverInterruptedJobs() will resume it on restart.
-            activeJobId = null
-            activeDiagnostics = null
-            engine.cancel("サービス終了")
-        }
+        ActiveSessionCoordinator.removeOnReleaseListener(onSessionReleased)
+        pauseActiveForResume("サービス終了")
         callbacks.kill()
         mainHandler.removeCallbacksAndMessages(null)
         super.onDestroy()
+    }
+
+    private fun pauseActiveForResume(reason: String) {
+        if (activeJobId != null) {
+            // Clear activeJobId before cancelling the engine so onFinished() does not overwrite
+            // STATE_RUNNING or delete staged input; recoverInterruptedJobs() will resume it on restart.
+            activeJobRecord?.let { runCatching { jobStore.save(it) } }
+            activeJobId = null
+            activeJobRecord = null
+            activeDiagnostics = null
+            engine.cancel(reason)
+            ActiveSessionCoordinator.release(ActiveSessionCoordinator.Owner.SERVICE)
+        }
     }
 
     private fun scheduleQueueProcessing() {
@@ -258,6 +287,10 @@ class TranscriptionService : Service() {
         val next = jobStore.nextQueuedJob()
         if (next == null) {
             leaveForegroundIfIdle()
+            return
+        }
+        if (!ActiveSessionCoordinator.tryAcquire(ActiveSessionCoordinator.Owner.SERVICE)) {
+            // MainActivity is currently using the on-device SpeechRecognizer; wait for its release callback.
             return
         }
 
@@ -313,7 +346,9 @@ class TranscriptionService : Service() {
         )
         jobStore.save(running)
         activeJobId = jobId
+        activeJobRecord = running
         activeDiagnostics = diagnostics
+        lastProgressPersistMs = now
         broadcastUpdate(running)
         enterOrUpdateForeground(running.info, force = true)
 
@@ -329,7 +364,9 @@ class TranscriptionService : Service() {
         )
         if (!started) {
             activeJobId = null
+            activeJobRecord = null
             activeDiagnostics = null
+            ActiveSessionCoordinator.release(ActiveSessionCoordinator.Owner.SERVICE)
             failJobImmediately(running, diagnostics, "文字起こしエンジンの起動に失敗しました")
         }
     }
@@ -337,7 +374,7 @@ class TranscriptionService : Service() {
     private val engineListener = object : TranscriptionEngine.Listener {
         override fun onProgress(snapshot: TranscriptionEngine.ProgressSnapshot) {
             val jobId = activeJobId ?: return
-            val current = jobStore.load(jobId) ?: return
+            val current = activeJobRecord ?: jobStore.load(jobId) ?: return
             if (current.info.isTerminal) return
             val now = System.currentTimeMillis()
             val updated = current.copy(
@@ -358,7 +395,14 @@ class TranscriptionService : Service() {
                     }
                 )
             )
-            jobStore.save(updated)
+            activeJobRecord = updated
+            // Persist metadata at a throttled cadence to avoid 2x/sec flash writes on multi-hour jobs.
+            if (now - lastProgressPersistMs >= PROGRESS_PERSIST_INTERVAL_MS ||
+                updated.info.eofSent != current.info.eofSent
+            ) {
+                lastProgressPersistMs = now
+                jobStore.save(updated)
+            }
             broadcastUpdate(updated)
             enterOrUpdateForeground(updated.info, force = false)
         }
@@ -367,26 +411,31 @@ class TranscriptionService : Service() {
             val jobId = activeJobId ?: return
             // Once the new attempt has confirmed output, any backup from an interrupted prior attempt is obsolete.
             runCatching { jobStore.previousTranscriptFile(jobId).delete() }
-            val current = jobStore.load(jobId) ?: return
+            val current = activeJobRecord ?: jobStore.load(jobId) ?: return
+            val now = System.currentTimeMillis()
             val updated = current.copy(
                 info = current.info.copy(
                     segmentCount = segmentCount,
                     confirmedChars = confirmedChars,
-                    updatedAtMs = System.currentTimeMillis(),
+                    updatedAtMs = now,
                     resultUri = TranscriptContentProvider.transcriptUriString(jobId)
                 )
             )
+            activeJobRecord = updated
+            lastProgressPersistMs = now
             jobStore.save(updated)
             broadcastUpdate(updated)
         }
 
         override fun onFinished(outcome: TranscriptionEngine.Outcome) {
             val jobId = activeJobId ?: return
+            val current = activeJobRecord ?: jobStore.load(jobId)
             val diagnostics = activeDiagnostics
             activeJobId = null
+            activeJobRecord = null
             activeDiagnostics = null
+            ActiveSessionCoordinator.release(ActiveSessionCoordinator.Owner.SERVICE)
 
-            val current = jobStore.load(jobId)
             if (current != null) {
                 val transcriptFile = jobStore.transcriptFile(jobId)
                 val prevFile = jobStore.previousTranscriptFile(jobId)
@@ -470,6 +519,7 @@ class TranscriptionService : Service() {
         jobStore.deleteStagedInput(jobId)
         jobStore.save(failed)
         jobStore.pruneOldTerminal()
+        ActiveSessionCoordinator.release(ActiveSessionCoordinator.Owner.SERVICE)
         broadcastUpdate(failed)
         mainHandler.post { processNext() }
     }
@@ -509,8 +559,14 @@ class TranscriptionService : Service() {
         return false
     }
 
-    private fun stageInputStream(jobId: String, input: InputStream): String {
-        val target = jobStore.stagedInputFile(jobId)
+    private fun queryDisplayName(uri: Uri): String? = runCatching {
+        contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use {
+            if (it.moveToFirst()) it.getString(0) else null
+        }
+    }.getOrNull()
+
+    private fun stageInputStream(jobId: String, displayName: String, input: InputStream): String {
+        val target = jobStore.stagedInputFile(jobId, displayName)
         target.parentFile?.mkdirs()
         var total = 0L
         try {
@@ -657,6 +713,7 @@ class TranscriptionService : Service() {
 
         private const val NOTIFICATION_CHANNEL_ID = "transcription_jobs"
         private const val NOTIFICATION_ID = 1001
+        private const val PROGRESS_PERSIST_INTERVAL_MS = 10_000L
 
         fun resumeQueueIntent(context: Context): Intent =
             Intent(context, TranscriptionService::class.java).setAction(ACTION_RESUME_QUEUE)

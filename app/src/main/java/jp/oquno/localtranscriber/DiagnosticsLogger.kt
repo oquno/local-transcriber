@@ -15,6 +15,7 @@ internal class DiagnosticsLogger(
         SimpleDateFormat("HH:mm:ss", Locale.US).format(Date())
     }
 ) {
+    private val lock = Any()
     private val lines = ArrayList<String>()
 
     // Per-session aggregated counters (reset on startSession).
@@ -32,11 +33,11 @@ internal class DiagnosticsLogger(
     private var pendingSegments = 0
     private val pendingEvents = LinkedHashMap<Int, Int>()
 
-    fun log(message: String) {
+    fun log(message: String) = synchronized(lock) {
         lines.add("[${timeProvider()}] $message")
     }
 
-    fun resetSessionCounters() {
+    fun resetSessionCounters() = synchronized(lock) {
         totalSpeechStarts = 0
         totalSpeechEnds = 0
         totalPartials = 0
@@ -46,7 +47,7 @@ internal class DiagnosticsLogger(
         clearPending()
     }
 
-    fun recordSpeechStart() {
+    fun recordSpeechStart() = synchronized(lock) {
         totalSpeechStarts++
         if (totalSpeechStarts == 1) {
             log("onBeginningOfSpeech (初回; 以降は集約)")
@@ -55,7 +56,7 @@ internal class DiagnosticsLogger(
         }
     }
 
-    fun recordSpeechEnd(sentBytes: Long, totalOrEstimatedBytes: Long) {
+    fun recordSpeechEnd(sentBytes: Long, totalOrEstimatedBytes: Long) = synchronized(lock) {
         totalSpeechEnds++
         if (totalSpeechEnds == 1) {
             val totalStr = if (totalOrEstimatedBytes > 0L) "$totalOrEstimatedBytes" else "不明"
@@ -65,12 +66,12 @@ internal class DiagnosticsLogger(
         }
     }
 
-    fun recordPartial() {
+    fun recordPartial() = synchronized(lock) {
         totalPartials++
         pendingPartials++
     }
 
-    fun recordSegment(segmentIndex: Int, sentSeconds: String, afterEof: Boolean, textLength: Int) {
+    fun recordSegment(segmentIndex: Int, sentSeconds: String, afterEof: Boolean, textLength: Int) = synchronized(lock) {
         totalSegments++
         if (afterEof) totalAfterEofSegments++
         // Log the first 3 segments, the first 5 post-EOF segments, and every 10th segment directly.
@@ -85,7 +86,7 @@ internal class DiagnosticsLogger(
         }
     }
 
-    fun recordEvent(eventType: Int) {
+    fun recordEvent(eventType: Int) = synchronized(lock) {
         val next = (totalEvents[eventType] ?: 0) + 1
         totalEvents[eventType] = next
         if (next == 1) {
@@ -95,15 +96,16 @@ internal class DiagnosticsLogger(
         }
     }
 
-    fun hasPendingAggregates(): Boolean =
+    fun hasPendingAggregates(): Boolean = synchronized(lock) {
         pendingSpeechStarts > 0 || pendingSpeechEnds > 0 || pendingPartials > 0 ||
             pendingSegments > 0 || pendingEvents.isNotEmpty()
+    }
 
     /**
      * Flushes aggregated delta counts as a single compact summary line.
      */
-    fun flushSummary(label: String, extra: String = "", force: Boolean = false) {
-        if (!force && !hasPendingAggregates()) return
+    fun flushSummary(label: String, extra: String = "", force: Boolean = false) = synchronized(lock) {
+        if (!force && !hasPendingAggregates()) return@synchronized
         val parts = ArrayList<String>()
         if (pendingSegments > 0) parts.add("segments+$pendingSegments")
         if (pendingSpeechStarts > 0) parts.add("speechStart+$pendingSpeechStarts")
@@ -120,30 +122,32 @@ internal class DiagnosticsLogger(
         clearPending()
     }
 
-    fun sessionTotalsLine(): String {
+    fun sessionTotalsLine(): String = synchronized(lock) {
         val eventStr = if (totalEvents.isEmpty()) "0" else {
             totalEvents.entries.joinToString(",") { "${it.key}x${it.value}" }
         }
-        return "イベント合計: segments=$totalSegments (EOF後=$totalAfterEofSegments), " +
+        "イベント合計: segments=$totalSegments (EOF後=$totalAfterEofSegments), " +
             "speechStart=$totalSpeechStarts, speechEnd=$totalSpeechEnds, " +
             "partials=$totalPartials, events=$eventStr"
     }
 
-    fun isNotEmpty(): Boolean = lines.isNotEmpty()
+    fun isNotEmpty(): Boolean = synchronized(lock) { lines.isNotEmpty() }
 
-    fun lineCount(): Int = lines.size
+    fun lineCount(): Int = synchronized(lock) { lines.size }
 
-    fun fullText(): String = buildString {
-        for (line in lines) {
-            append(line)
-            append('\n')
+    fun fullText(): String = synchronized(lock) {
+        buildString {
+            for (line in lines) {
+                append(line)
+                append('\n')
+            }
         }
     }
 
-    fun recentText(limit: Int = maxDisplayLines): String {
-        if (lines.size <= limit) return fullText()
+    fun recentText(limit: Int = maxDisplayLines): String = synchronized(lock) {
+        if (lines.size <= limit) return@synchronized fullText()
         val omitted = lines.size - limit
-        return buildString {
+        buildString {
             append("... (過去 ")
             append(omitted)
             append(" 行を画面表示から省略。全件は「診断ログをTXTに保存」で取得可能) ...\n")
