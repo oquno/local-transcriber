@@ -9,10 +9,10 @@ Pixel 7で Android 標準のオンデバイス音声認識が外部音声ファ�
 - Android MediaExtractor と MediaCodec で最初の音声トラックを読み込み、PCM16 little-endian、16 kHz、モノラルへ変換。WAV、MP3、M4A/AAC、Ogg/Opus、FLACなど、端末のデコーダが対応する形式。独自コンテナは未対応。
 - createOnDeviceSpeechRecognizer() でのみ認識する。通常のクラウド用SpeechRecognizerへのフォールバックはしない。
 - EXTRA_AUDIO_SOURCE に ParcelFileDescriptor の読み取り側、EXTRA_SEGMENTED_SESSION に EXTRA_AUDIO_SOURCE を指定。書き込み側を閉じてEOFを通知。
-- onSegmentResults の確定結果を改行区切りで格納。onPartialResults は参考表示のみ。通常の onResults のみ返った場合は要確認として結果を保存できる。
-- UTF-8 TXT出力、診断ログの保存、経過時間、PCM送信量、処理速度（元音声秒数÷認識処理秒数）、エラーコード、セグメント数。
-- 最速送信 / 実時間相当の送信を切り替え可能。30秒送信停止、EOF後60秒でタイムアウト。
-- 変換済みPCMはアプリのキャッシュへ一時保存（約115.2 MB/時）。終了時・中断時に削除し、次の起動時にも残存ファイルを掃除。元音声は削除しない。
+- onSegmentResults の確定結果を改行区切りで格納し、確定セグメントごとにアプリ専用ストレージへ逐次自動保存（中断・エラー・強制終了後も「保存済みの結果を回収」から復元可能）。onPartialResults は参考表示のみ。通常の onResults のみ返った場合は要確認として結果を保存できる。
+- UTF-8 TXT出力、診断ログの保存（高頻度の開始/終了・暫定・イベントを集約して軽量化）、PCM変換進捗（進捗率・経過時間・推定残り時間）、PCM転送率と音声認識進捗の分離表示、処理速度、エラーコード、セグメント数。
+- 最速送信 / 実時間相当の送信を切り替え可能。初期30秒送信停止、送信中60秒無活動、EOF後は最後の認識進捗イベントから60秒無活動（および音声長に応じた最大待機上限）でタイムアウト。
+- MediaExtractor / MediaCodec によるデコード・リサンプリングと PCM パイプ送信を有界リングバッファ（2 MiB・バックプレッシャー付き）で並行ストリーミング処理し、一時PCMファイルを作成しない（旧バージョンが残した一時ファイルは起動時に掃除）。元音声は削除しない。
 
 ## ビルド
 
